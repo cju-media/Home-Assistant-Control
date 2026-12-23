@@ -1,0 +1,4 @@
+node_modules/
+.env
+ha-client.config.json
+.DS_Store
