@@ -31,11 +31,18 @@ function emitReady() {
 }
 
 class HAWS {
-    constructor({ url, token, pingMs = 25000, reconnectMs = 2000 }) {
+    constructor({ url, token, pingMs = 25000, reconnectMs = 2000, callTimeoutMs = 20000, holdMs = 10 * 60 * 1000 }) {
         this.url = url;
         this.token = token;
         this.pingMs = pingMs;
         this.reconnectMs = reconnectMs;
+        this.callTimeoutMs = callTimeoutMs;
+        this.holdMs = holdMs;             // how long a failed command stays worth re-sending
+        this.authFailed = false;
+        this.entityStates = new Map();    // entity_id -> state
+        this.levels = new Map();          // entity_id -> brightness
+        this.stateSubId = null;
+        this.slots = new Map();           // entity_id -> { next, held, running, timer }
 
         this.ws = null;
         this.msgId = 1;
@@ -55,6 +62,7 @@ class HAWS {
         }
         this.ws = null;
         this.authOk = false;
+        this.#failPending('WebSocket closed'); // the old socket's close event is ignored
     }
 
     async reconfigure({ url, token } = {}) {
@@ -72,7 +80,7 @@ class HAWS {
         }
 
         await new Promise((resolve) => {
-            this.ws = new WebSocket(this.url);
+            const ws = this.ws = new WebSocket(this.url, { handshakeTimeout: 10000 });
 
             this.ws.on('open', () => { });
 
@@ -80,9 +88,9 @@ class HAWS {
                 console.error('WS error:', e.message);
             });
 
-            this.ws.on('close', () => this.#onClose());
+            this.ws.on('close', () => { if (ws === this.ws) this.#onClose(); });
 
-            this.ws.on('message', (raw) => this.#onMessage(raw, resolve));
+            this.ws.on('message', (raw) => { if (ws === this.ws) this.#onMessage(raw, resolve); });
         });
 
         this.#startPing();
@@ -103,15 +111,18 @@ class HAWS {
 
         if (msg.type === 'auth_ok') {
             this.authOk = true;
+            this.authFailed = false;
             console.log('[HA] connected');
             haReady = true;            // mark HA ready for the top-level latch
             emitReady();               // if server is listening too, emit BRIDGE_READY
             initialResolve?.();        // resolve connect() awaiter
+            this.#trackStates().catch((e) => console.error('[HA] state tracking failed:', e.message));
             return;
         }
 
         if (msg.type === 'auth_invalid') {
             console.error('HA auth failed:', msg.message || '');
+            this.authFailed = true;
             // Reject all in-flight
             this.pending.forEach(({ reject }) => reject(new Error('Auth failed')));
             this.pending.clear();
@@ -124,6 +135,12 @@ class HAWS {
             this.pending.delete(msg.id);
             if (msg.success) cb.resolve(msg.result);
             else cb.reject(new Error(msg.error?.message || 'HA error'));
+            return;
+        }
+
+        if (msg.type === 'event' && msg.id === this.stateSubId) {
+            const d = msg.event?.data;
+            if (d?.entity_id) this.#noteState(d.entity_id, d.new_state?.state, d.new_state?.attributes?.brightness);
             return;
         }
 
@@ -142,7 +159,12 @@ class HAWS {
             return;
         }
 
-        if (msg.type === 'pong') return;
+        if (msg.type === 'pong') {
+            const cb = this.pending.get(msg.id);
+            this.pending.delete(msg.id);
+            cb?.resolve();
+            return;
+        }
     }
 
     #onClose() {
@@ -152,20 +174,30 @@ class HAWS {
         this.#stopPing();
 
         // Fail in-flight requests
-        const err = new Error('WebSocket closed');
-        this.pending.forEach(({ reject }) => reject(err));
-        this.pending.clear();
+        this.#failPending('WebSocket closed');
 
         // Attempt reconnect after a pause, so a down/refusing HA isn't hammered
-        setTimeout(() => this.connect().catch(() => { }), this.reconnectMs);
+        setTimeout(() => this.connect().catch(() => { }), this.authFailed ? 30000 : this.reconnectMs);
+    }
+
+    #failPending(message) {
+        const calls = [...this.pending.values()];
+        this.pending.clear();
+        calls.forEach(({ reject }) => reject(new Error(message)));
     }
 
     #startPing() {
         this.#stopPing();
         this.pinger = setInterval(() => {
-            try {
-                this.ws?.send(JSON.stringify({ type: 'ping' }));
-            } catch { }
+            // No pong means the connection is dead even if the socket looks open: reconnect
+            const ws = this.ws;
+            if (!this.authOk) return;
+            this.#send({ type: 'ping' }, { timeoutMs: Math.min(10000, this.pingMs) }).catch(() => {
+                if (ws === this.ws && ws?.readyState === WebSocket.OPEN) {
+                    console.error('[HA] no reply to ping, reconnecting');
+                    ws.terminate();
+                }
+            });
         }, this.pingMs);
     }
 
@@ -174,20 +206,120 @@ class HAWS {
         this.pinger = null;
     }
 
-    #send(payload) {
+    #send(payload, { timeoutMs = this.callTimeoutMs, onId } = {}) {
         if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.authOk) {
-            return Promise.reject(new Error('WS not ready'));
+            return Promise.reject(new Error('Not connected to Home Assistant'));
         }
         const id = this.msgId++;
+        onId?.(id);
         return new Promise((resolve, reject) => {
-            this.pending.set(id, { resolve, reject });
+            const timer = setTimeout(() => {
+                this.pending.delete(id);
+                reject(new Error('Home Assistant did not reply in time'));
+            }, timeoutMs);
+            this.pending.set(id, {
+                resolve: (v) => { clearTimeout(timer); resolve(v); },
+                reject: (e) => { clearTimeout(timer); reject(e); },
+            });
             try {
                 this.ws.send(JSON.stringify({ id, ...payload }));
             } catch (e) {
+                clearTimeout(timer);
                 this.pending.delete(id);
                 reject(e);
             }
         });
+    }
+
+    // ----- Entity availability -----
+    async #trackStates() {
+        this.stateSubId = null;
+        this.entityStates.clear();
+        await this.#send({ type: 'subscribe_events', event_type: 'state_changed' }, { onId: (id) => { this.stateSubId = id; } });
+        const states = await this.getStates();
+        states.forEach((st) => this.#noteState(st.entity_id, st.state, st.attributes?.brightness));
+    }
+
+    #noteState(entityId, state, brightness) {
+        this.levels.set(entityId, brightness);
+        const before = this.entityStates.get(entityId);
+        if (state === undefined) this.entityStates.delete(entityId);
+        else this.entityStates.set(entityId, state);
+        if (this.slots.has(entityId) && before !== state && (before === 'unavailable' || state === 'unavailable')) {
+            console.log(`[HA] ${entityId} is ${state === 'unavailable' ? 'unavailable' : 'available again'}`);
+        }
+        if (state !== undefined && state !== 'unavailable' && (before === undefined || before === 'unavailable')) this.#resendHeld(entityId);
+    }
+
+    // ----- Light/switch commands: one at a time per entity, newest value wins -----
+    // The final value must land, so a command that fails is retried, and is sent
+    // again when Home Assistant or the device comes back (within holdMs).
+    setEntity(domain, service, data) {
+        const entityId = data.entity_id;
+        let slot = this.slots.get(entityId);
+        if (!slot) this.slots.set(entityId, slot = { next: null, held: null, running: false, timer: null });
+        clearTimeout(slot.timer);
+        slot.held = null;
+        slot.next?.resolve({ superseded: true });
+        return new Promise((resolve, reject) => {
+            slot.next = { domain, service, data, at: Date.now(), tries: 0, resolve, reject };
+            this.#runSlot(entityId, slot);
+        });
+    }
+
+    async #runSlot(entityId, slot) {
+        if (slot.running) return;
+        slot.running = true;
+        while (slot.next) {
+            const cmd = slot.next;
+            slot.next = null;
+            try {
+                if (this.entityStates.get(entityId) === 'unavailable') throw new Error('unavailable in Home Assistant');
+                cmd.tries++;
+                const levelBefore = this.levels.get(entityId);
+                cmd.resolve(await this.callService(cmd.domain, cmd.service, cmd.data));
+                // Some integrations (decora_wifi) hide failed calls, so check the resulting state
+                if (!slot.next && cmd.tries < 3 && !this.#looksApplied(entityId, cmd, levelBefore)) {
+                    console.error(`[HA] ${entityId} did not change, retrying`);
+                    slot.held = cmd;
+                    slot.timer = setTimeout(() => this.#resendHeld(entityId), 1000 * cmd.tries);
+                }
+            } catch (e) {
+                console.error(`[HA] ${entityId} ${cmd.service} not applied: ${e.message}`);
+                cmd.reject(new Error(`${entityId}: ${e.message}`));
+                if (!slot.next) {
+                    slot.held = cmd;
+                    // Retry only while connected and available; otherwise wait for it to come back
+                    if (this.authOk && this.entityStates.get(entityId) !== 'unavailable' && cmd.tries < 4) {
+                        slot.timer = setTimeout(() => this.#resendHeld(entityId), 1000 * 2 ** (cmd.tries - 1));
+                    }
+                }
+            }
+        }
+        slot.running = false;
+    }
+
+    #looksApplied(entityId, { service, data }, levelBefore) {
+        const state = this.entityStates.get(entityId);
+        if (state !== 'on' && state !== 'off') return true; // unknown: nothing to compare
+        const want = data.brightness;
+        const wantOn = service === 'turn_on' && want !== 0;
+        if ((state === 'on') !== wantOn) return false;
+        const level = this.levels.get(entityId);
+        if (!wantOn || typeof want !== 'number' || typeof level !== 'number') return true;
+        return Math.abs(level - want) <= 8 || level !== levelBefore; // dimmers may clamp to a minimum
+    }
+
+    #resendHeld(entityId) {
+        const slot = this.slots.get(entityId);
+        const cmd = slot?.held;
+        if (!cmd || slot.running) return;
+        clearTimeout(slot.timer);
+        slot.held = null;
+        if (Date.now() - cmd.at > this.holdMs) return;
+        console.log(`[HA] ${entityId} re-sending last ${cmd.service}`);
+        slot.next = cmd;
+        this.#runSlot(entityId, slot);
     }
 
     callService(domain, service, data = {}) {
@@ -200,8 +332,8 @@ class HAWS {
     }
 
     async subscribe(eventType) {
-        const id = await this.#send({ type: 'subscribe_events', event_type: eventType || null })
-            .then(() => this.msgId - 1);
+        let id;
+        await this.#send({ type: 'subscribe_events', ...(eventType ? { event_type: eventType } : {}) }, { onId: (i) => { id = i; } });
         this.eventSubs.set(id, { type: eventType || null, clients: new Set() });
         return id;
     }
@@ -213,7 +345,7 @@ class HAWS {
 }
 
 (async () => {
-    const ha = new HAWS({ url: HA_URL, token: HA_TOKEN });
+    const ha = new HAWS({ url: HA_URL, token: HA_TOKEN, pingMs: Number(process.env.PING_MS || 25000) });
 
     const app = express();
     app.use(cors());
@@ -258,7 +390,12 @@ class HAWS {
     app.post('/call_service', async (req, res) => {
         try {
             const { domain, service, data } = req.body || {};
-            const result = await ha.callService(domain, service, data || {});
+            const coalesce = (domain === 'light' || domain === 'switch')
+                && (service === 'turn_on' || service === 'turn_off')
+                && typeof data?.entity_id === 'string' && !data.entity_id.includes(',');
+            const result = coalesce
+                ? await ha.setEntity(domain, service, data)
+                : await ha.callService(domain, service, data || {});
             res.json({ ok: true, result });
         } catch (e) {
             res.status(500).json({ ok: false, error: e.message });

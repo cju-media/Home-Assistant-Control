@@ -35,7 +35,7 @@ async function get(pathname) {
     return data;
 }
 async function post(pathname, body) {
-    const { data } = await axios.post(`${BASE}${pathname}`, body, { timeout: 10000 });
+    const { data } = await axios.post(`${BASE}${pathname}`, body, { timeout: 30000 });
     return data;
 }
 async function health() {
@@ -313,7 +313,7 @@ maxApi.addHandler('call', async (...args) => {
         maxApi.outlet('call_ok', domain, service);
         if (out?.result) maxApi.outlet('call_result', JSON.stringify(out.result));
     } catch (e) {
-        maxApi.outlet('error', 'call', e.message);
+        maxApi.outlet('error', 'call', e.response?.data?.error || e.message);
     }
 });
 
