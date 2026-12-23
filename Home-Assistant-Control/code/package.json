@@ -12,11 +12,12 @@
   "dependencies": {
     "axios": "^1.11.0",
     "child_process": "^1.0.2",
-    "cors": "^2.8.6",
+    "cors": "^2.8.5",
     "dotenv": "^17.2.1",
     "eventsource": "^4.0.0",
-    "express": "^5.3.0",
+    "express": "^5.1.0",
+    "os": "^0.1.2",
     "path": "^0.12.7",
-    "ws": "^8.23.4"
+    "ws": "^8.18.3"
   }
 }

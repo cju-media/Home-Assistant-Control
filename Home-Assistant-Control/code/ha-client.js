@@ -109,6 +109,7 @@ async function launchBridge({ env = {} } = {}) {
         for (let i = 0; i < 40; i++) { // ~12s at 300ms
             const h = await health();
             if (h && h.server_up) { serverUp = true; break; }
+            if (!bridgeProc) return; // killed or crashed (reported via bridge_exit)
             await new Promise((r) => setTimeout(r, 300));
         }
         if (!serverUp) {
@@ -155,6 +156,28 @@ async function killBridge() {
     }
 }
 
+// Relaunch the bridge with new settings. Requests are queued, and any launch still
+// in progress is stopped first, so a set_* message sent right after load isn't lost.
+let restartQueue = Promise.resolve();
+function restartBridge(env) {
+    const run = async () => {
+        await killBridge();
+        while (isLaunching) await new Promise((r) => setTimeout(r, 50));
+        await killBridge();
+        await launchBridge({ env });
+
+        // A bridge we didn't start (e.g. from the patch's [shell]) may own the port:
+        // pass the settings to it instead.
+        const info = await get('/info').catch(() => null);
+        const updates = {};
+        if (env.HA_URL && info && info.ha_url !== env.HA_URL) updates.ha_url = env.HA_URL;
+        if (env.HA_TOKEN && info && !bridgeProc) updates.ha_token = env.HA_TOKEN;
+        if (Object.keys(updates).length) await post('/admin/reconnect', updates);
+    };
+    restartQueue = restartQueue.then(run).catch((e) => maxApi.outlet('error', 'restart_bridge', e.message));
+    return restartQueue;
+}
+
 // ---- Auto-launch on load if not healthy ----
 (async () => {
     const h = await health();
@@ -180,7 +203,9 @@ async function killBridge() {
 
 // Base URL (bridge address) controls
 maxApi.addHandler('base', (url) => {
-    BASE = url;
+    // Accept "host:port" as well as a full URL
+    const u = String(url).trim().replace(/\/$/, '');
+    BASE = /^https?:\/\//.test(u) ? u : `http://${u}`;
     maxApi.outlet('base', BASE);
 });
 
@@ -233,8 +258,7 @@ maxApi.addHandler('set_ha_url', async (wsUrl) => {
     if (!wsUrl || !/^wss?:\/\//.test(wsUrl)) {
         return maxApi.outlet('error', 'set_ha_url', 'Use ws:// or wss:// URL');
     }
-    await killBridge();
-    await launchBridge({ env: { HA_URL: wsUrl } });
+    await restartBridge({ HA_URL: wsUrl });
     maxApi.outlet('ha_url', wsUrl);
 });
 
@@ -256,22 +280,19 @@ maxApi.addHandler('set_ha_ip', async (ip) => {
             }
         }
     }
-    await killBridge();
-    await launchBridge({ env: { HA_URL: wsUrl } });
+    await restartBridge({ HA_URL: wsUrl });
     maxApi.outlet('ha_url', wsUrl);
 });
 
 maxApi.addHandler('set_ha_token', async (token) => {
     if (!token) return maxApi.outlet('error', 'set_ha_token', 'token required');
-    await killBridge();
-    await launchBridge({ env: { HA_TOKEN: token } });
+    await restartBridge({ HA_TOKEN: token });
     maxApi.outlet('ha_token_set', 1);
 });
 
 maxApi.addHandler('set_bridge_port', async (port = '3001') => {
     const p = String(port);
-    await killBridge();
-    await launchBridge({ env: { PORT: p } });
+    await restartBridge({ PORT: p });
     // Update BASE to use the new port on current host
     try {
         const u = new URL(BASE);
